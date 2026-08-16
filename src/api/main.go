@@ -49,6 +49,9 @@ func main() {
 		if err := k8s.EnsureAgentNamespace(context.Background()); err != nil {
 			log.Printf("WARNING: could not ensure agent namespace: %v", err)
 		}
+		// Run-scoped agents are disposable and each holds a PVC, so something
+		// has to collect them.
+		go k8s.StartReaper(context.Background(), k8s.DefaultReaperConfig())
 	}
 
 	mux := http.NewServeMux()
