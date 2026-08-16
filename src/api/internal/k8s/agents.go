@@ -18,6 +18,23 @@ import (
 
 const defaultAgentImage = "ghcr.io/asymmetric-effort/convocate/agent:latest"
 
+// agentAuthDir is where the Claude CLI looks for a projected OAuth token when
+// it runs in a container. The path is compiled into the CLI — it is not derived
+// from $HOME — so the token mount goes here and nowhere else. The CLI reads
+// ".oauth_token" from this directory when neither ANTHROPIC_AUTH_TOKEN nor
+// CLAUDE_CODE_OAUTH_TOKEN is set in the environment, which is exactly the
+// posture we want: a file, never an env var.
+const agentAuthDir = "/home/claude/.claude/remote"
+
+// gitCredentialHelper reads the projected GitHub token at the moment git needs
+// it. The token is not interpolated here — this string holds only a path, so it
+// is safe to carry in the pod manifest.
+const gitCredentialHelper = `!f() { echo username=x-access-token; echo "password=$(cat ` +
+	agentTokenDir + `/github_token)"; }; f`
+
+// agentTokenDir holds the non-Claude tokens projected out of OpenBao.
+const agentTokenDir = "/var/run/secrets/convocate"
+
 // Default resource values for agent pods
 const (
 	defaultCPURequest  = "500m"
@@ -132,27 +149,84 @@ func UpdateAgentConfigMap(ctx context.Context, podName, claudeMd string) error {
 	return err
 }
 
-// CreateAgentSecret creates a K8s Secret for the Anthropic API key.
-func CreateAgentSecret(ctx context.Context, podName, apiKey string) error {
-	if apiKey == "" {
-		return nil // No secret needed
+// externalSecretGVR is the ESO ExternalSecret resource, used for both create
+// and cleanup so the two cannot drift apart.
+func externalSecretGVR() schema.GroupVersionResource {
+	return schema.GroupVersionResource{
+		Group:    "external-secrets.io",
+		Version:  "v1",
+		Resource: "externalsecrets",
 	}
-	secret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "secret-" + podName,
-			Namespace: AgentNamespace,
-			Labels: map[string]string{
-				"convocate.io/type":  "agent-secret",
-				"convocate.io/agent": podName,
+}
+
+// CreateAgentExternalSecret creates an ExternalSecret that projects the owner's
+// long-lived tokens out of OpenBao and into a K8s Secret for this agent.
+//
+// The tokens are per-user, keyed by SAML identity: OpenBao path
+// secret/agents/<owner> holds "oauth_token" (from `claude setup-token`, against
+// the owner's Claude subscription) and "github_token" (write access for pushing
+// the run's branch).
+//
+// Nothing here handles the secret value. ESO reconciles OpenBao into the Secret,
+// and the pod projects the Secret as files at 0400 — the token never becomes an
+// environment variable and never appears in the pod manifest.
+func CreateAgentExternalSecret(ctx context.Context, podName, owner string) error {
+	if DynClient == nil {
+		log.Printf("[agent] Dynamic client not available — skipping ExternalSecret creation")
+		return nil
+	}
+	if owner == "" {
+		return fmt.Errorf("create agent ExternalSecret: empty owner")
+	}
+
+	es := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "external-secrets.io/v1",
+			"kind":       "ExternalSecret",
+			"metadata": map[string]interface{}{
+				"name":      "tokens-" + podName,
+				"namespace": AgentNamespace,
+				"labels": map[string]interface{}{
+					"convocate.io/type":  "agent-tokens",
+					"convocate.io/agent": podName,
+					"convocate.io/owner": owner,
+				},
+			},
+			"spec": map[string]interface{}{
+				"refreshInterval": "1h",
+				"secretStoreRef": map[string]interface{}{
+					"name": "openbao-backend",
+					"kind": "ClusterSecretStore",
+				},
+				"target": map[string]interface{}{
+					"name":           "tokens-" + podName,
+					"creationPolicy": "Owner",
+				},
+				"data": []interface{}{
+					map[string]interface{}{
+						// Filename the Claude CLI looks for at its well-known
+						// remote-auth path. Not arbitrary — see agentAuthDir.
+						"secretKey": ".oauth_token",
+						"remoteRef": map[string]interface{}{
+							"key":      "agents/" + owner,
+							"property": "oauth_token",
+						},
+					},
+					map[string]interface{}{
+						"secretKey": "github_token",
+						"remoteRef": map[string]interface{}{
+							"key":      "agents/" + owner,
+							"property": "github_token",
+						},
+					},
+				},
 			},
 		},
-		StringData: map[string]string{
-			"ANTHROPIC_API_KEY": apiKey,
-		},
 	}
-	_, err := Client.CoreV1().Secrets(AgentNamespace).Create(ctx, secret, metav1.CreateOptions{})
+
+	_, err := DynClient.Resource(externalSecretGVR()).Namespace(AgentNamespace).Create(ctx, es, metav1.CreateOptions{})
 	if err != nil && !strings.Contains(err.Error(), "already exists") {
-		return fmt.Errorf("create agent Secret: %w", err)
+		return fmt.Errorf("create agent ExternalSecret: %w", err)
 	}
 	return nil
 }
@@ -184,7 +258,7 @@ func CreateAgentPod(ctx context.Context, req types.CreateAgentRequest, owner str
 	if err := CreateAgentConfigMap(ctx, podName, req.ClaudeMd); err != nil {
 		return nil, err
 	}
-	if err := CreateAgentSecret(ctx, podName, req.AnthropicApiKey); err != nil {
+	if err := CreateAgentExternalSecret(ctx, podName, owner); err != nil {
 		return nil, err
 	}
 	if err := CreateAgentCertificate(ctx, podName); err != nil {
@@ -215,18 +289,14 @@ func CreateAgentPod(ctx context.Context, req types.CreateAgentRequest, owner str
 		{Name: "HOME", Value: "/home/claude/state"},
 	}
 
-	// Add API key from secret if provided
-	if req.AnthropicApiKey != "" {
-		env = append(env, corev1.EnvVar{
-			Name: "ANTHROPIC_API_KEY",
-			ValueFrom: &corev1.EnvVarSource{
-				SecretKeyRef: &corev1.SecretKeySelector{
-					LocalObjectReference: corev1.LocalObjectReference{Name: "secret-" + podName},
-					Key:                  "ANTHROPIC_API_KEY",
-				},
-			},
-		})
-	}
+	// Teach git to read the projected token at use time. The helper carries a
+	// path, not a secret, so it is safe in the pod manifest — and the token
+	// stays in its 0400 file rather than being copied into a gitconfig.
+	env = append(env,
+		corev1.EnvVar{Name: "GIT_CONFIG_COUNT", Value: "1"},
+		corev1.EnvVar{Name: "GIT_CONFIG_KEY_0", Value: "credential.helper"},
+		corev1.EnvVar{Name: "GIT_CONFIG_VALUE_0", Value: gitCredentialHelper},
+	)
 
 	// Add logging flag
 	if req.Logging {
@@ -252,6 +322,8 @@ func CreateAgentPod(ctx context.Context, req types.CreateAgentRequest, owner str
 		{Name: "claude-md", MountPath: "/home/claude/CLAUDE.md", SubPath: "CLAUDE.md", ReadOnly: true},
 		{Name: "tls", MountPath: "/etc/tls", ReadOnly: true},
 		{Name: "tmp", MountPath: "/tmp"},
+		{Name: "claude-auth", MountPath: agentAuthDir, ReadOnly: true},
+		{Name: "tokens", MountPath: agentTokenDir, ReadOnly: true},
 	}
 
 	// Volumes
@@ -272,6 +344,30 @@ func CreateAgentPod(ctx context.Context, req types.CreateAgentRequest, owner str
 		}},
 		{Name: "tmp", VolumeSource: corev1.VolumeSource{
 			EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory},
+		}},
+		// Two views of the one ESO-managed Secret, both 0400. The Claude CLI
+		// insists on its own filename at its own path, so that key is projected
+		// alone; everything else lands under agentTokenDir. Optional so a pod
+		// can still start and report why while ESO is still reconciling.
+		{Name: "claude-auth", VolumeSource: corev1.VolumeSource{
+			Secret: &corev1.SecretVolumeSource{
+				SecretName:  "tokens-" + podName,
+				Optional:    boolPtr(true),
+				DefaultMode: int32Ptr(0400),
+				Items: []corev1.KeyToPath{
+					{Key: ".oauth_token", Path: ".oauth_token"},
+				},
+			},
+		}},
+		{Name: "tokens", VolumeSource: corev1.VolumeSource{
+			Secret: &corev1.SecretVolumeSource{
+				SecretName:  "tokens-" + podName,
+				Optional:    boolPtr(true),
+				DefaultMode: int32Ptr(0400),
+				Items: []corev1.KeyToPath{
+					{Key: "github_token", Path: "github_token"},
+				},
+			},
 		}},
 		// Writable HOME. Deliberately not a subPath of the workspace PVC: the
 		// agent clones its repo at the workspace root, and a state directory
@@ -430,14 +526,16 @@ func DeleteAgentPod(ctx context.Context, name string) error {
 	cleanupResource("ConfigMap", "cm-"+name, func() error {
 		return Client.CoreV1().ConfigMaps(AgentNamespace).Delete(ctx, "cm-"+name, metav1.DeleteOptions{})
 	})
-	cleanupResource("Secret", "secret-"+name, func() error {
-		return Client.CoreV1().Secrets(AgentNamespace).Delete(ctx, "secret-"+name, metav1.DeleteOptions{})
-	})
-	// Clean up TLS certificate and its secret
+	// Clean up TLS certificate, the token ExternalSecret, and their secrets.
+	// Deleting the ExternalSecret takes the projected Secret with it —
+	// creationPolicy: Owner makes ESO the owner of that object.
 	if DynClient != nil {
 		certGVR := schema.GroupVersionResource{Group: "cert-manager.io", Version: "v1", Resource: "certificates"}
 		cleanupResource("Certificate", "tls-"+name, func() error {
 			return DynClient.Resource(certGVR).Namespace(AgentNamespace).Delete(ctx, "tls-"+name, metav1.DeleteOptions{})
+		})
+		cleanupResource("ExternalSecret", "tokens-"+name, func() error {
+			return DynClient.Resource(externalSecretGVR()).Namespace(AgentNamespace).Delete(ctx, "tokens-"+name, metav1.DeleteOptions{})
 		})
 	}
 	cleanupResource("TLS Secret", "tls-"+name, func() error {
@@ -518,6 +616,9 @@ func valueOr(r *types.AgentResources, getter func(*types.AgentResources) string,
 }
 
 func boolPtr(b bool) *bool { return &b }
+
+// int32Ptr returns a pointer to the given int32.
+func int32Ptr(i int32) *int32 { return &i }
 
 // intstr8443 returns an IntOrString for port 8443.
 func intstr8443() intstr.IntOrString {

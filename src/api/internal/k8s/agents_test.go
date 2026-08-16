@@ -3,10 +3,12 @@ package k8s
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	fakedynamic "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
@@ -232,35 +234,51 @@ func TestUpdateAgentConfigMap_NotFound(t *testing.T) {
 	}
 }
 
-func TestCreateAgentSecret(t *testing.T) {
-	cs := fake.NewSimpleClientset()
-	Client = cs
+func TestCreateAgentExternalSecret(t *testing.T) {
+	DynClient = fakedynamic.NewSimpleDynamicClient(runtime.NewScheme())
+	defer func() { DynClient = nil }()
 	ctx := context.Background()
 
-	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: AgentNamespace}}
-	cs.CoreV1().Namespaces().Create(ctx, ns, metav1.CreateOptions{})
-
-	err := CreateAgentSecret(ctx, "test-pod", "sk-test-key")
-	if err != nil {
-		t.Fatalf("CreateAgentSecret: %v", err)
+	if err := CreateAgentExternalSecret(ctx, "test-pod", "alice"); err != nil {
+		t.Fatalf("CreateAgentExternalSecret: %v", err)
 	}
 
-	secret, err := cs.CoreV1().Secrets(AgentNamespace).Get(ctx, "secret-test-pod", metav1.GetOptions{})
+	got, err := DynClient.Resource(externalSecretGVR()).Namespace(AgentNamespace).
+		Get(ctx, "tokens-test-pod", metav1.GetOptions{})
 	if err != nil {
-		t.Fatalf("Secret not created: %v", err)
+		t.Fatalf("ExternalSecret not created: %v", err)
 	}
-	if secret.Labels["convocate.io/type"] != "agent-secret" {
-		t.Fatal("expected agent-secret label")
+
+	// The OpenBao path is what scopes a token to one person. If this stops
+	// being keyed by the caller's SAML identity, every agent reads every
+	// user's subscription token.
+	data, _, err := unstructured.NestedSlice(got.Object, "spec", "data")
+	if err != nil || len(data) != 2 {
+		t.Fatalf("expected 2 spec.data entries, got %d (%v)", len(data), err)
+	}
+	for _, entry := range data {
+		ref := entry.(map[string]interface{})["remoteRef"].(map[string]interface{})
+		if ref["key"] != "agents/alice" {
+			t.Fatalf("expected remoteRef.key agents/alice, got %v", ref["key"])
+		}
 	}
 }
 
-func TestCreateAgentSecret_EmptyKey(t *testing.T) {
-	Client = fake.NewSimpleClientset()
-	ctx := context.Background()
+func TestCreateAgentExternalSecret_NoOwner(t *testing.T) {
+	DynClient = fakedynamic.NewSimpleDynamicClient(runtime.NewScheme())
+	defer func() { DynClient = nil }()
 
-	err := CreateAgentSecret(ctx, "test-pod", "")
-	if err != nil {
-		t.Fatal("expected no error for empty API key")
+	// An empty owner would resolve to the OpenBao path "agents/", which is not
+	// anyone's. Refuse rather than project a secret nobody owns.
+	if err := CreateAgentExternalSecret(context.Background(), "test-pod", ""); err == nil {
+		t.Fatal("expected an error for an empty owner")
+	}
+}
+
+func TestCreateAgentExternalSecret_NoDynClient(t *testing.T) {
+	DynClient = nil
+	if err := CreateAgentExternalSecret(context.Background(), "test-pod", "alice"); err != nil {
+		t.Fatalf("expected a no-op without a dynamic client, got %v", err)
 	}
 }
 
@@ -412,33 +430,71 @@ func TestCreateAgentPod_WithSecurity(t *testing.T) {
 	}
 }
 
-func TestCreateAgentPod_WithAPIKey(t *testing.T) {
+func TestCreateAgentPod_NoTokenInEnv(t *testing.T) {
 	cs := fake.NewSimpleClientset()
 	Client = cs
-	DynClient = nil
+	DynClient = fakedynamic.NewSimpleDynamicClient(runtime.NewScheme())
+	defer func() { DynClient = nil }()
 	ctx := context.Background()
 
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: AgentNamespace}}
 	cs.CoreV1().Namespaces().Create(ctx, ns, metav1.CreateOptions{})
 
-	req := types.CreateAgentRequest{
-		Project:         "proj-key",
-		AnthropicApiKey: "sk-test-12345",
-	}
-	_, err := CreateAgentPod(ctx, req, "user1")
-	if err != nil {
-		t.Fatalf("CreateAgentPod with API key: %v", err)
+	if _, err := CreateAgentPod(ctx, types.CreateAgentRequest{Project: "proj-key"}, "alice"); err != nil {
+		t.Fatalf("CreateAgentPod: %v", err)
 	}
 
 	pod, _ := cs.CoreV1().Pods(AgentNamespace).Get(ctx, "agent-proj-key", metav1.GetOptions{})
-	foundKeyEnv := false
-	for _, e := range pod.Spec.Containers[0].Env {
-		if e.Name == "ANTHROPIC_API_KEY" {
-			foundKeyEnv = true
+	c := pod.Spec.Containers[0]
+
+	// Hard rule: tokens live in files, never in environment variables. Nothing
+	// on this container may carry a secret value or a reference to one.
+	for _, e := range c.Env {
+		if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil {
+			t.Fatalf("env %s pulls from a Secret", e.Name)
+		}
+		switch e.Name {
+		case "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+			"GITHUB_TOKEN", "GH_TOKEN":
+			t.Fatalf("token env var %s must not be set", e.Name)
 		}
 	}
-	if !foundKeyEnv {
-		t.Fatal("expected ANTHROPIC_API_KEY env var when key provided")
+
+	// The git credential helper is allowed in env precisely because it carries
+	// a path and not a value.
+	var helper string
+	for _, e := range c.Env {
+		if e.Name == "GIT_CONFIG_VALUE_0" {
+			helper = e.Value
+		}
+	}
+	if !strings.Contains(helper, agentTokenDir+"/github_token") {
+		t.Fatalf("git credential helper does not read the projected token: %q", helper)
+	}
+
+	// Both projections must be mode 0400 and read-only.
+	seen := map[string]bool{}
+	for _, v := range pod.Spec.Volumes {
+		if v.Secret == nil || v.Secret.SecretName != "tokens-agent-proj-key" {
+			continue
+		}
+		seen[v.Name] = true
+		if v.Secret.DefaultMode == nil || *v.Secret.DefaultMode != 0400 {
+			t.Fatalf("volume %s is not mode 0400", v.Name)
+		}
+	}
+	for _, name := range []string{"claude-auth", "tokens"} {
+		if !seen[name] {
+			t.Fatalf("expected a %s volume backed by the token Secret", name)
+		}
+	}
+	for _, m := range c.VolumeMounts {
+		if (m.Name == "claude-auth" || m.Name == "tokens") && !m.ReadOnly {
+			t.Fatalf("mount %s must be read-only", m.Name)
+		}
+		if m.Name == "claude-auth" && m.MountPath != agentAuthDir {
+			t.Fatalf("claude-auth must mount at the CLI's compiled-in path, got %s", m.MountPath)
+		}
 	}
 }
 
@@ -693,20 +749,15 @@ func TestCreateAgentConfigMap_AlreadyExists(t *testing.T) {
 	}
 }
 
-func TestCreateAgentSecret_AlreadyExists(t *testing.T) {
-	cs := fake.NewSimpleClientset()
-	Client = cs
+func TestCreateAgentExternalSecret_AlreadyExists(t *testing.T) {
+	DynClient = fakedynamic.NewSimpleDynamicClient(runtime.NewScheme())
+	defer func() { DynClient = nil }()
 	ctx := context.Background()
 
-	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: AgentNamespace}}
-	cs.CoreV1().Namespaces().Create(ctx, ns, metav1.CreateOptions{})
-
-	err := CreateAgentSecret(ctx, "dup-pod", "key1")
-	if err != nil {
+	if err := CreateAgentExternalSecret(ctx, "dup-pod", "alice"); err != nil {
 		t.Fatalf("first create: %v", err)
 	}
-	err = CreateAgentSecret(ctx, "dup-pod", "key2")
-	if err != nil {
+	if err := CreateAgentExternalSecret(ctx, "dup-pod", "alice"); err != nil {
 		t.Fatalf("second create should not error: %v", err)
 	}
 }
@@ -756,18 +807,16 @@ func TestCreateAgentConfigMap_NonExistsError(t *testing.T) {
 	}
 }
 
-func TestCreateAgentSecret_NonExistsError(t *testing.T) {
-	cs := fake.NewSimpleClientset()
-	Client = cs
-	ctx := context.Background()
-
-	cs.PrependReactor("create", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+func TestCreateAgentExternalSecret_CreateError(t *testing.T) {
+	dc := fakedynamic.NewSimpleDynamicClient(runtime.NewScheme())
+	dc.PrependReactor("create", "externalsecrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, fmt.Errorf("quota exceeded")
 	})
+	DynClient = dc
+	defer func() { DynClient = nil }()
 
-	err := CreateAgentSecret(ctx, "test-pod", "key1")
-	if err == nil {
-		t.Fatal("expected error from CreateAgentSecret")
+	if err := CreateAgentExternalSecret(context.Background(), "test-pod", "alice"); err == nil {
+		t.Fatal("expected error from CreateAgentExternalSecret")
 	}
 }
 
@@ -817,14 +866,14 @@ func TestCreateAgentPod_SecretError(t *testing.T) {
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: AgentNamespace}}
 	cs.CoreV1().Namespaces().Create(ctx, ns, metav1.CreateOptions{})
 
-	cs.PrependReactor("create", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		return true, nil, fmt.Errorf("secret error")
+	cs.PrependReactor("create", "persistentvolumeclaims", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, fmt.Errorf("quota exceeded")
 	})
 
-	req := types.CreateAgentRequest{Project: "proj-fail-secret", AnthropicApiKey: "sk-test"}
+	req := types.CreateAgentRequest{Project: "proj-fail-pvc"}
 	_, err := CreateAgentPod(ctx, req, "user1")
 	if err == nil {
-		t.Fatal("expected error from CreateAgentPod when Secret fails")
+		t.Fatal("expected error from CreateAgentPod when the PVC fails")
 	}
 }
 

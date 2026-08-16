@@ -40,17 +40,16 @@ type AgentNetwork struct {
 
 // CreateAgentRequest represents a request to create an agent-container.
 type CreateAgentRequest struct {
-	Project         string          `json:"project"`
-	NodeID          string          `json:"nodeId"`
-	Image           string          `json:"image,omitempty"`
-	Command         string          `json:"command,omitempty"`
-	ClaudeFlags     []string        `json:"claudeFlags,omitempty"`
-	Resources       *AgentResources `json:"resources,omitempty"`
-	Security        *AgentSecurity  `json:"security,omitempty"` // admin-only
-	Network         *AgentNetwork   `json:"network,omitempty"`
-	Logging         bool            `json:"logging,omitempty"`
-	AnthropicApiKey string          `json:"anthropicApiKey,omitempty"`
-	ClaudeMd        string          `json:"claudeMd,omitempty"`
+	Project     string          `json:"project"`
+	NodeID      string          `json:"nodeId"`
+	Image       string          `json:"image,omitempty"`
+	Command     string          `json:"command,omitempty"`
+	ClaudeFlags []string        `json:"claudeFlags,omitempty"`
+	Resources   *AgentResources `json:"resources,omitempty"`
+	Security    *AgentSecurity  `json:"security,omitempty"` // admin-only
+	Network     *AgentNetwork   `json:"network,omitempty"`
+	Logging     bool            `json:"logging,omitempty"`
+	ClaudeMd    string          `json:"claudeMd,omitempty"`
 }
 
 // ConfigureAgentRequest represents a request to update an agent-container.

@@ -164,7 +164,6 @@ function CreateAgentDialog({
   const [capabilities, setCapabilities] = useState<string[]>([]);
   const [additionalEgress, setAdditionalEgress] = useState<string[]>([]);
   const [claudeMd, setClaudeMd] = useState("");
-  const [apiKey, setApiKey] = useState("");
   const [logging, setLogging] = useState(false);
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -205,7 +204,6 @@ function CreateAgentDialog({
         claudeFlags: claudeFlags.length > 0 ? claudeFlags : undefined,
         resources: { cpuLimit, memoryLimit, storageSize },
         claudeMd: claudeMd.trim() || undefined,
-        anthropicApiKey: apiKey.trim() || undefined,
         logging,
       };
       // Admin-only security fields
@@ -220,7 +218,7 @@ function CreateAgentDialog({
       setProject(""); setIsNewProject(false); setClaudeFlags(["--dangerously-skip-permissions"]);
       setCpuLimit("2"); setMemoryLimit("2Gi"); setStorageSize("2Gi");
       setCapabilities([]); setAdditionalEgress([]);
-      setClaudeMd(""); setApiKey(""); setLogging(false);
+      setClaudeMd(""); setLogging(false);
       onCreated();
       onClose();
     } catch (err: any) {
@@ -228,7 +226,7 @@ function CreateAgentDialog({
     } finally {
       setSubmitting(false);
     }
-  }, [project, claudeFlags, cpuLimit, memoryLimit, storageSize, capabilities, additionalEgress, claudeMd, apiKey, logging, isAdmin, existingProjects, onCreated, onClose]);
+  }, [project, claudeFlags, cpuLimit, memoryLimit, storageSize, capabilities, additionalEgress, claudeMd, logging, isAdmin, existingProjects, onCreated, onClose]);
 
   if (!open) return null;
 
@@ -275,7 +273,6 @@ function CreateAgentDialog({
         placeholder: "e.g. --dangerously-skip-permissions",
         label: "Claude CLI flags",
       }),
-      h(TextField, { placeholder: "Anthropic API Key (optional, for headless auth)", type: "password", value: apiKey, onChange: (v: string) => setApiKey(v) }),
 
       // Resources
       sectionLabel("Resources"),
