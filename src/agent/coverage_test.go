@@ -1036,10 +1036,9 @@ func TestHandleRestart_ProcessNotStartable(t *testing.T) {
 
 func TestNewProcess_BadWorkDir(t *testing.T) {
 	m := NewMetrics()
-	// Setting a nonexistent workdir — bash -c claude will still start
-	// because cmd.Start() doesn't validate dir immediately on all systems.
-	// However exec.Command("bash"...) with bad dir might fail.
-	p, err := NewProcess(nil, "/nonexistent/workdir/xyz", m)
+	// Setting a nonexistent workdir: cmd.Start() does not validate dir
+	// immediately on all systems, so either outcome is acceptable here.
+	p, err := NewProcess(commandSpec{mode: ModeInteractive}, "/nonexistent/workdir/xyz", m)
 	if err != nil {
 		// Expected on systems where workdir is validated at start
 		return

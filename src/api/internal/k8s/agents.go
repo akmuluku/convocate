@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -262,6 +263,9 @@ func CreateAgentPod(ctx context.Context, req types.CreateAgentRequest, owner str
 	if err := req.ValidateRepo(); err != nil {
 		return nil, err
 	}
+	if err := req.ValidateMode(); err != nil {
+		return nil, err
+	}
 
 	podName := fmt.Sprintf("agent-%s", req.Project)
 	labels := map[string]string{
@@ -311,6 +315,29 @@ func CreateAgentPod(ctx context.Context, req types.CreateAgentRequest, owner str
 		// from $HOME and cannot start without it. Using the PVC rather than an
 		// emptyDir keeps session state across pod restarts.
 		{Name: "HOME", Value: agentHomeDir},
+	}
+
+	// Mode and its parameters. The objective is user prose — it travels as its
+	// own env var and reaches the child as a single argv element, never through
+	// a shell.
+	if req.Mode != "" {
+		env = append(env, corev1.EnvVar{Name: "AGENT_MODE", Value: req.Mode})
+	}
+	if req.Objective != "" {
+		env = append(env, corev1.EnvVar{Name: "AGENT_OBJECTIVE", Value: req.Objective})
+	}
+	if req.Limits != nil {
+		if req.Limits.MaxIterations > 0 {
+			env = append(env, corev1.EnvVar{
+				Name: "AGENT_MAX_ITERATIONS", Value: strconv.Itoa(req.Limits.MaxIterations)})
+		}
+		if req.Limits.MaxTokens > 0 {
+			env = append(env, corev1.EnvVar{
+				Name: "AGENT_MAX_TOKENS", Value: strconv.Itoa(req.Limits.MaxTokens)})
+		}
+		if req.Limits.StopWhen != "" {
+			env = append(env, corev1.EnvVar{Name: "AGENT_STOP_WHEN", Value: req.Limits.StopWhen})
+		}
 	}
 
 	env = append(env, gitEnv()...)

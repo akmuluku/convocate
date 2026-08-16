@@ -33,6 +33,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -81,6 +82,7 @@ type agentConfig struct {
 	nodeName     string
 	listenAddr   string
 	saTokenPath  string
+	spec         commandSpec
 }
 
 // parseAgentConfig reads environment variables and returns configuration.
@@ -96,7 +98,35 @@ func parseAgentConfig() agentConfig {
 		nodeName:     envOr("NODE_NAME", "unknown"),
 		listenAddr:   envOr("LISTEN_ADDR", ":8443"),
 		saTokenPath:  envOr("SA_TOKEN_PATH", "/var/run/secrets/kubernetes.io/serviceaccount/token"),
+		spec:         parseCommandSpec(),
 	}
+}
+
+// parseCommandSpec reads the mode and its parameters. An unknown mode is fatal
+// rather than silently interactive: a pod asked to run unattended that quietly
+// waits for input instead would look healthy and do nothing.
+func parseCommandSpec() commandSpec {
+	mode, err := parseMode(os.Getenv("AGENT_MODE"))
+	if err != nil {
+		log.Fatalf("[wrapper] %v", err)
+	}
+	return commandSpec{
+		mode:          mode,
+		claudeFlags:   strings.Fields(envOr("CLAUDE_FLAGS", "")),
+		objective:     os.Getenv("AGENT_OBJECTIVE"),
+		maxIterations: envInt("AGENT_MAX_ITERATIONS"),
+		maxTokens:     envInt("AGENT_MAX_TOKENS"),
+		stopWhen:      os.Getenv("AGENT_STOP_WHEN"),
+	}
+}
+
+// envInt reads a non-negative integer, treating anything unparseable as unset.
+func envInt(key string) int {
+	n, err := strconv.Atoi(os.Getenv(key))
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
 }
 
 // buildServer creates the HTTP server components from the given config and process.
@@ -186,11 +216,12 @@ func run(sigCh <-chan os.Signal) {
 	cfg := parseAgentConfig()
 
 	log.Printf("[wrapper] convocate-agent-wrapper %s starting", version)
-	log.Printf("[wrapper] pod=%s node=%s flags=%v", cfg.podName, cfg.nodeName, cfg.claudeFlags)
+	log.Printf("[wrapper] pod=%s node=%s mode=%s flags=%v",
+		cfg.podName, cfg.nodeName, cfg.spec.mode, cfg.claudeFlags)
 
 	metrics := NewMetrics()
 
-	proc, err := NewProcess(cfg.claudeFlags, cfg.workDir, metrics)
+	proc, err := NewProcess(cfg.spec, cfg.workDir, metrics)
 	if err != nil {
 		log.Fatalf("[wrapper] Failed to start Claude CLI: %v", err)
 	}
