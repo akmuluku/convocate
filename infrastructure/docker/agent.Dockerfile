@@ -101,7 +101,10 @@ RUN groupadd -g 1337 claude && \
 # /home/claude/state is the mount target for the writable HOME — the root
 # filesystem is read-only, so ~/.claude, ~/.claude.json and ~/.gnhf/config.yml
 # have nowhere else to land.
-RUN mkdir -p /home/claude/workspace /home/claude/state /tmp && \
+# /home/claude/.claude/remote is where the Claude CLI looks for a projected
+# OAuth token; the path is compiled into the CLI, not derived from $HOME.
+RUN mkdir -p /home/claude/workspace /home/claude/state \
+        /home/claude/.claude/remote /var/run/secrets/convocate /tmp && \
     chown -R claude:claude /home/claude
 
 # Runtime user
