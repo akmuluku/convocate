@@ -910,3 +910,71 @@ func TestCreateAgentPod_CertificateFailsNonFatal(t *testing.T) {
 		t.Fatal("expected non-nil agent")
 	}
 }
+
+func TestCreateAgentPod_WritableHome(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	Client = cs
+	DynClient = nil
+	ctx := context.Background()
+
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: AgentNamespace}}
+	cs.CoreV1().Namespaces().Create(ctx, ns, metav1.CreateOptions{})
+
+	req := types.CreateAgentRequest{Project: "proj-home"}
+	if _, err := CreateAgentPod(ctx, req, "admin"); err != nil {
+		t.Fatalf("CreateAgentPod: %v", err)
+	}
+
+	pod, err := cs.CoreV1().Pods(AgentNamespace).Get(ctx, "agent-proj-home", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("pod not created: %v", err)
+	}
+
+	// The root filesystem stays read-only; HOME has to point somewhere writable
+	// or neither the Claude CLI nor gnhf can write their config.
+	c := pod.Spec.Containers[0]
+	if c.SecurityContext == nil || c.SecurityContext.ReadOnlyRootFilesystem == nil ||
+		!*c.SecurityContext.ReadOnlyRootFilesystem {
+		t.Fatal("expected ReadOnlyRootFilesystem to remain true")
+	}
+
+	var home string
+	for _, e := range c.Env {
+		if e.Name == "HOME" {
+			home = e.Value
+		}
+	}
+	if home != "/home/claude/state" {
+		t.Fatalf("expected HOME=/home/claude/state, got %q", home)
+	}
+
+	var mounted bool
+	for _, m := range c.VolumeMounts {
+		if m.MountPath == home {
+			if m.ReadOnly {
+				t.Fatal("HOME mount must be writable")
+			}
+			mounted = true
+		}
+		// A state directory nested in the workspace would show up in git status.
+		if m.MountPath == "/home/claude/workspace" && m.SubPath != "" {
+			t.Fatalf("workspace mount gained a subPath: %q", m.SubPath)
+		}
+	}
+	if !mounted {
+		t.Fatalf("expected a volume mounted at %s", home)
+	}
+
+	var backed bool
+	for _, v := range pod.Spec.Volumes {
+		if v.Name == "home" {
+			if v.EmptyDir == nil {
+				t.Fatal("expected home volume to be an emptyDir")
+			}
+			backed = true
+		}
+	}
+	if !backed {
+		t.Fatal("expected a home volume")
+	}
+}
