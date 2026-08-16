@@ -207,6 +207,12 @@ func CreateAgentPod(ctx context.Context, req types.CreateAgentRequest, owner str
 		{Name: "LISTEN_ADDR", Value: ":8443"},
 		{Name: "WORK_DIR", Value: "/home/claude/workspace"},
 		{Name: "CLAUDE_MD_PATH", Value: "/home/claude/CLAUDE.md"},
+		// The root filesystem is read-only, so HOME points at a writable
+		// subPath of the workspace PVC. Both the Claude CLI (~/.claude,
+		// ~/.claude.json) and gnhf (~/.gnhf/config.yml) resolve their config
+		// from $HOME and cannot start without it. Using the PVC rather than an
+		// emptyDir keeps session state across pod restarts.
+		{Name: "HOME", Value: "/home/claude/state"},
 	}
 
 	// Add API key from secret if provided
@@ -242,6 +248,7 @@ func CreateAgentPod(ctx context.Context, req types.CreateAgentRequest, owner str
 	// Volume mounts
 	volumeMounts := []corev1.VolumeMount{
 		{Name: "workspace", MountPath: "/home/claude/workspace"},
+		{Name: "home", MountPath: "/home/claude/state"},
 		{Name: "claude-md", MountPath: "/home/claude/CLAUDE.md", SubPath: "CLAUDE.md", ReadOnly: true},
 		{Name: "tls", MountPath: "/etc/tls", ReadOnly: true},
 		{Name: "tmp", MountPath: "/tmp"},
@@ -265,6 +272,12 @@ func CreateAgentPod(ctx context.Context, req types.CreateAgentRequest, owner str
 		}},
 		{Name: "tmp", VolumeSource: corev1.VolumeSource{
 			EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory},
+		}},
+		// Writable HOME. Deliberately not a subPath of the workspace PVC: the
+		// agent clones its repo at the workspace root, and a state directory
+		// nested there would show up in git status.
+		{Name: "home", VolumeSource: corev1.VolumeSource{
+			EmptyDir: &corev1.EmptyDirVolumeSource{},
 		}},
 	}
 

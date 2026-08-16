@@ -10,6 +10,7 @@ FROM ghcr.io/asymmetric-effort/convocate/ubuntu-base:${UBUNTU_BASE_TAG} AS build
 
 ARG GO_VERSION=1.26.3
 ARG CLAUDE_VERSION=2.1.197
+ARG GNHF_VERSION=0.1.44
 ARG NODE_MAJOR=24
 ARG DEPS_URL
 
@@ -37,6 +38,10 @@ RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_VERSION} && \
     echo "Claude installed at: $(which claude)" && \
     echo "npm root: $(npm root -g)"
 
+# Install gnhf (pinned version) — drives the autonomous loop in the pod
+RUN npm install -g gnhf@${GNHF_VERSION} && \
+    echo "gnhf installed at: $(which gnhf)"
+
 # Compile Go wrapper binary
 WORKDIR /build
 COPY src/agent/ .
@@ -55,6 +60,7 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
+        git \
         gnupg && \
     curl -fsSL https://deb.nodesource.com/setup_${NODE_MAJOR}.x | bash - && \
     apt-get install -y --no-install-recommends nodejs && \
@@ -73,15 +79,29 @@ COPY --from=build /convocate-agent-wrapper /usr/bin/convocate-agent-wrapper
 # Copy entire npm global directory (includes Claude CLI and all its deps)
 COPY --from=build /usr/lib/node_modules /usr/lib/node_modules
 
-# Copy npm global bin links
-COPY --from=build /usr/bin/claude /usr/bin/claude
+# Recreate the npm global bin links.
+#
+# These must be symlinks, not copies. COPY dereferences a symlink source, and a
+# dereferenced bin resolves its imports relative to /usr/bin rather than to the
+# package it came from — so gnhf, whose entrypoint is an ESM script importing
+# commander, fails at startup with ERR_MODULE_NOT_FOUND. claude happens to
+# survive being copied because its target is self-contained, but it is linked
+# here for the same reason.
+RUN ln -s ../lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe /usr/bin/claude && \
+    ln -s ../lib/node_modules/gnhf/dist/cli.mjs /usr/bin/gnhf && \
+    claude --version && \
+    gnhf --version && \
+    git --version
 
 # Create claude user (UID 1337, GID 1337)
 RUN groupadd -g 1337 claude && \
     useradd -u 1337 -g 1337 -m -s /bin/bash claude
 
-# Create required directories
-RUN mkdir -p /home/claude/workspace /tmp && \
+# Create required directories.
+# /home/claude/state is the mount target for the writable HOME — the root
+# filesystem is read-only, so ~/.claude, ~/.claude.json and ~/.gnhf/config.yml
+# have nowhere else to land.
+RUN mkdir -p /home/claude/workspace /home/claude/state /tmp && \
     chown -R claude:claude /home/claude
 
 # Runtime user
