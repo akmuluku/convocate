@@ -298,10 +298,11 @@ func TestCreateAgentPod(t *testing.T) {
 		Logging:     true,
 	}
 
-	agent, err := CreateAgentPod(ctx, req, "admin")
+	created, err := CreateAgentPod(ctx, req, "admin")
 	if err != nil {
 		t.Fatalf("CreateAgentPod: %v", err)
 	}
+	agent := created
 	if agent == nil {
 		t.Fatal("expected non-nil agent")
 	}
@@ -309,7 +310,7 @@ func TestCreateAgentPod(t *testing.T) {
 		t.Fatalf("expected project myproject, got %s", agent.Project)
 	}
 
-	pod, err := cs.CoreV1().Pods(AgentNamespace).Get(ctx, "agent-myproject", metav1.GetOptions{})
+	pod, err := cs.CoreV1().Pods(AgentNamespace).Get(ctx, created.ID, metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("pod not created: %v", err)
 	}
@@ -331,12 +332,13 @@ func TestCreateAgentPod_DefaultImage(t *testing.T) {
 	cs.CoreV1().Namespaces().Create(ctx, ns, metav1.CreateOptions{})
 
 	req := types.CreateAgentRequest{Project: "proj-default"}
-	agent, err := CreateAgentPod(ctx, req, "user1")
+	created, err := CreateAgentPod(ctx, req, "user1")
 	if err != nil {
 		t.Fatalf("CreateAgentPod: %v", err)
 	}
+	agent := created
 
-	pod, _ := cs.CoreV1().Pods(AgentNamespace).Get(ctx, "agent-proj-default", metav1.GetOptions{})
+	pod, _ := cs.CoreV1().Pods(AgentNamespace).Get(ctx, created.ID, metav1.GetOptions{})
 	if pod.Spec.Containers[0].Image != defaultAgentImage {
 		t.Fatalf("expected default image %s, got %s", defaultAgentImage, pod.Spec.Containers[0].Image)
 	}
@@ -358,12 +360,12 @@ func TestCreateAgentPod_CustomImage(t *testing.T) {
 		Project: "proj-custom",
 		Image:   "custom-image:v1",
 	}
-	_, err := CreateAgentPod(ctx, req, "user1")
+	created, err := CreateAgentPod(ctx, req, "user1")
 	if err != nil {
 		t.Fatalf("CreateAgentPod: %v", err)
 	}
 
-	pod, _ := cs.CoreV1().Pods(AgentNamespace).Get(ctx, "agent-proj-custom", metav1.GetOptions{})
+	pod, _ := cs.CoreV1().Pods(AgentNamespace).Get(ctx, created.ID, metav1.GetOptions{})
 	if pod.Spec.Containers[0].Image != "custom-image:v1" {
 		t.Fatalf("expected custom-image:v1, got %s", pod.Spec.Containers[0].Image)
 	}
@@ -413,12 +415,12 @@ func TestCreateAgentPod_WithSecurity(t *testing.T) {
 			},
 		},
 	}
-	_, err := CreateAgentPod(ctx, req, "admin")
+	created, err := CreateAgentPod(ctx, req, "admin")
 	if err != nil {
 		t.Fatalf("CreateAgentPod with security: %v", err)
 	}
 
-	pod, _ := cs.CoreV1().Pods(AgentNamespace).Get(ctx, "agent-proj-sec", metav1.GetOptions{})
+	pod, _ := cs.CoreV1().Pods(AgentNamespace).Get(ctx, created.ID, metav1.GetOptions{})
 	foundDocker := false
 	for _, v := range pod.Spec.Volumes {
 		if v.Name == "docker-sock" {
@@ -440,11 +442,12 @@ func TestCreateAgentPod_NoTokenInEnv(t *testing.T) {
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: AgentNamespace}}
 	cs.CoreV1().Namespaces().Create(ctx, ns, metav1.CreateOptions{})
 
-	if _, err := CreateAgentPod(ctx, types.CreateAgentRequest{Project: "proj-key"}, "alice"); err != nil {
+	created, err := CreateAgentPod(ctx, types.CreateAgentRequest{Project: "proj-key"}, "alice")
+	if err != nil {
 		t.Fatalf("CreateAgentPod: %v", err)
 	}
 
-	pod, _ := cs.CoreV1().Pods(AgentNamespace).Get(ctx, "agent-proj-key", metav1.GetOptions{})
+	pod, _ := cs.CoreV1().Pods(AgentNamespace).Get(ctx, created.ID, metav1.GetOptions{})
 	c := pod.Spec.Containers[0]
 
 	// Hard rule: tokens live in files, never in environment variables. Nothing
@@ -475,7 +478,7 @@ func TestCreateAgentPod_NoTokenInEnv(t *testing.T) {
 	// Both projections must be mode 0400 and read-only.
 	seen := map[string]bool{}
 	for _, v := range pod.Spec.Volumes {
-		if v.Secret == nil || v.Secret.SecretName != "tokens-agent-proj-key" {
+		if v.Secret == nil || v.Secret.SecretName != "tokens-"+created.ID {
 			continue
 		}
 		seen[v.Name] = true
@@ -508,12 +511,12 @@ func TestCreateAgentPod_NoNodeSelector(t *testing.T) {
 	cs.CoreV1().Namespaces().Create(ctx, ns, metav1.CreateOptions{})
 
 	req := types.CreateAgentRequest{Project: "proj-nonode"}
-	_, err := CreateAgentPod(ctx, req, "user1")
+	created, err := CreateAgentPod(ctx, req, "user1")
 	if err != nil {
 		t.Fatalf("CreateAgentPod: %v", err)
 	}
 
-	pod, _ := cs.CoreV1().Pods(AgentNamespace).Get(ctx, "agent-proj-nonode", metav1.GetOptions{})
+	pod, _ := cs.CoreV1().Pods(AgentNamespace).Get(ctx, created.ID, metav1.GetOptions{})
 	if pod.Spec.NodeSelector != nil {
 		t.Fatal("expected no node selector when NodeID is empty")
 	}
@@ -687,12 +690,12 @@ func TestCreateAgentPod_ClaudeMdDefault(t *testing.T) {
 		Project: "proj-claudemd",
 		// ClaudeMd empty — should use default
 	}
-	_, err := CreateAgentPod(ctx, req, "user1")
+	created, err := CreateAgentPod(ctx, req, "user1")
 	if err != nil {
 		t.Fatalf("CreateAgentPod: %v", err)
 	}
 
-	cm, _ := cs.CoreV1().ConfigMaps(AgentNamespace).Get(ctx, "cm-agent-proj-claudemd", metav1.GetOptions{})
+	cm, _ := cs.CoreV1().ConfigMaps(AgentNamespace).Get(ctx, "cm-"+created.ID, metav1.GetOptions{})
 	if cm.Data["CLAUDE.md"] != defaultClaudeMd {
 		t.Fatal("expected default CLAUDE.md content")
 	}
@@ -970,11 +973,12 @@ func TestCreateAgentPod_WritableHome(t *testing.T) {
 	cs.CoreV1().Namespaces().Create(ctx, ns, metav1.CreateOptions{})
 
 	req := types.CreateAgentRequest{Project: "proj-home"}
-	if _, err := CreateAgentPod(ctx, req, "admin"); err != nil {
+	created, err := CreateAgentPod(ctx, req, "admin")
+	if err != nil {
 		t.Fatalf("CreateAgentPod: %v", err)
 	}
 
-	pod, err := cs.CoreV1().Pods(AgentNamespace).Get(ctx, "agent-proj-home", metav1.GetOptions{})
+	pod, err := cs.CoreV1().Pods(AgentNamespace).Get(ctx, created.ID, metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("pod not created: %v", err)
 	}
@@ -1043,11 +1047,12 @@ func TestCreateAgentPod_InitContainerClonesRepo(t *testing.T) {
 		Repo:    "https://github.com/acme/widget.git",
 		Branch:  "feat/thing",
 	}
-	if _, err := CreateAgentPod(ctx, req, "alice"); err != nil {
+	created, err := CreateAgentPod(ctx, req, "alice")
+	if err != nil {
 		t.Fatalf("CreateAgentPod: %v", err)
 	}
 
-	pod, _ := cs.CoreV1().Pods(AgentNamespace).Get(ctx, "agent-proj-clone", metav1.GetOptions{})
+	pod, _ := cs.CoreV1().Pods(AgentNamespace).Get(ctx, created.ID, metav1.GetOptions{})
 	if len(pod.Spec.InitContainers) != 1 {
 		t.Fatalf("expected 1 init container, got %d", len(pod.Spec.InitContainers))
 	}
@@ -1110,10 +1115,11 @@ func TestCreateAgentPod_NoRepoNoInitContainer(t *testing.T) {
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: AgentNamespace}}
 	cs.CoreV1().Namespaces().Create(ctx, ns, metav1.CreateOptions{})
 
-	if _, err := CreateAgentPod(ctx, types.CreateAgentRequest{Project: "proj-norepo"}, "alice"); err != nil {
+	created, err := CreateAgentPod(ctx, types.CreateAgentRequest{Project: "proj-norepo"}, "alice")
+	if err != nil {
 		t.Fatalf("CreateAgentPod: %v", err)
 	}
-	pod, _ := cs.CoreV1().Pods(AgentNamespace).Get(ctx, "agent-proj-norepo", metav1.GetOptions{})
+	pod, _ := cs.CoreV1().Pods(AgentNamespace).Get(ctx, created.ID, metav1.GetOptions{})
 	if len(pod.Spec.InitContainers) != 0 {
 		t.Fatalf("expected no init container without a repo, got %d", len(pod.Spec.InitContainers))
 	}
@@ -1154,11 +1160,12 @@ func TestCreateAgentPod_InitContainerDoesNotInheritAdminCapabilities(t *testing.
 		Repo:     "https://github.com/acme/widget.git",
 		Security: &types.AgentSecurity{Capabilities: []string{"NET_ADMIN"}},
 	}
-	if _, err := CreateAgentPod(ctx, req, "alice"); err != nil {
+	created, err := CreateAgentPod(ctx, req, "alice")
+	if err != nil {
 		t.Fatalf("CreateAgentPod: %v", err)
 	}
 
-	pod, _ := cs.CoreV1().Pods(AgentNamespace).Get(ctx, "agent-proj-caps", metav1.GetOptions{})
+	pod, _ := cs.CoreV1().Pods(AgentNamespace).Get(ctx, created.ID, metav1.GetOptions{})
 	ic := pod.Spec.InitContainers[0]
 	if len(ic.SecurityContext.Capabilities.Add) != 0 {
 		t.Fatalf("init container inherited added capabilities: %v", ic.SecurityContext.Capabilities.Add)
@@ -1187,11 +1194,12 @@ func TestCreateAgentPod_AutonomousMode(t *testing.T) {
 		Objective: objective,
 		Limits:    &types.AgentLimits{MaxIterations: 10, MaxTokens: 5000000, StopWhen: "tests pass"},
 	}
-	if _, err := CreateAgentPod(ctx, req, "alice"); err != nil {
+	created, err := CreateAgentPod(ctx, req, "alice")
+	if err != nil {
 		t.Fatalf("CreateAgentPod: %v", err)
 	}
 
-	pod, _ := cs.CoreV1().Pods(AgentNamespace).Get(ctx, "agent-proj-auto", metav1.GetOptions{})
+	pod, _ := cs.CoreV1().Pods(AgentNamespace).Get(ctx, created.ID, metav1.GetOptions{})
 	env := map[string]string{}
 	for _, e := range pod.Spec.Containers[0].Env {
 		env[e.Name] = e.Value
@@ -1223,10 +1231,11 @@ func TestCreateAgentPod_InteractiveModeSetsNoLoopEnv(t *testing.T) {
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: AgentNamespace}}
 	cs.CoreV1().Namespaces().Create(ctx, ns, metav1.CreateOptions{})
 
-	if _, err := CreateAgentPod(ctx, types.CreateAgentRequest{Project: "proj-inter"}, "alice"); err != nil {
+	created, err := CreateAgentPod(ctx, types.CreateAgentRequest{Project: "proj-inter"}, "alice")
+	if err != nil {
 		t.Fatalf("CreateAgentPod: %v", err)
 	}
-	pod, _ := cs.CoreV1().Pods(AgentNamespace).Get(ctx, "agent-proj-inter", metav1.GetOptions{})
+	pod, _ := cs.CoreV1().Pods(AgentNamespace).Get(ctx, created.ID, metav1.GetOptions{})
 	for _, e := range pod.Spec.Containers[0].Env {
 		switch e.Name {
 		case "AGENT_MODE", "AGENT_OBJECTIVE", "AGENT_MAX_ITERATIONS",
@@ -1256,5 +1265,108 @@ func TestCreateAgentPod_RejectsAutonomousWithoutObjective(t *testing.T) {
 	if _, err := cs.CoreV1().PersistentVolumeClaims(AgentNamespace).
 		Get(ctx, "pvc-agent-proj-noobj", metav1.GetOptions{}); err == nil {
 		t.Fatal("resources were created for a rejected request")
+	}
+}
+
+func TestCreateAgentPod_RunScopedNotProjectScoped(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	Client = cs
+	DynClient = fakedynamic.NewSimpleDynamicClient(runtime.NewScheme())
+	defer func() { DynClient = nil }()
+	ctx := context.Background()
+
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: AgentNamespace}}
+	cs.CoreV1().Namespaces().Create(ctx, ns, metav1.CreateOptions{})
+
+	req := types.CreateAgentRequest{
+		Project:   "widget",
+		Repo:      "https://github.com/acme/widget.git",
+		Branch:    "feat/auth",
+		Mode:      types.AgentModeAutonomous,
+		Objective: "refactor the auth layer",
+	}
+
+	// Two runs on one project. Under the old naming these collided, which is
+	// what made one-agent-per-project a rule rather than a policy.
+	first, err := CreateAgentPod(ctx, req, "alice")
+	if err != nil {
+		t.Fatalf("first run: %v", err)
+	}
+	second, err := CreateAgentPod(ctx, req, "alice")
+	if err != nil {
+		t.Fatalf("second run on the same project: %v", err)
+	}
+	if first.ID == second.ID {
+		t.Fatal("two runs share an ID")
+	}
+
+	pods, _ := cs.CoreV1().Pods(AgentNamespace).List(ctx, metav1.ListOptions{
+		LabelSelector: "convocate.io/project=widget",
+	})
+	if len(pods.Items) != 2 {
+		t.Fatalf("expected 2 pods for the project, got %d", len(pods.Items))
+	}
+
+	// Every dependent resource must follow the run, not the project, or the
+	// second run would mount the first run's workspace.
+	for _, id := range []string{first.ID, second.ID} {
+		if _, err := cs.CoreV1().PersistentVolumeClaims(AgentNamespace).
+			Get(ctx, "pvc-"+id, metav1.GetOptions{}); err != nil {
+			t.Fatalf("no PVC for run %s: %v", id, err)
+		}
+		if _, err := cs.CoreV1().ConfigMaps(AgentNamespace).
+			Get(ctx, "cm-"+id, metav1.GetOptions{}); err != nil {
+			t.Fatalf("no ConfigMap for run %s: %v", id, err)
+		}
+	}
+}
+
+func TestCreateAgentPod_RunDetailIsRecoverable(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	Client = cs
+	DynClient = fakedynamic.NewSimpleDynamicClient(runtime.NewScheme())
+	defer func() { DynClient = nil }()
+	ctx := context.Background()
+
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: AgentNamespace}}
+	cs.CoreV1().Namespaces().Create(ctx, ns, metav1.CreateOptions{})
+
+	req := types.CreateAgentRequest{
+		Project:   "My Widget/Thing",
+		Repo:      "https://github.com/acme/widget.git",
+		Branch:    "feat/auth-rework",
+		Mode:      types.AgentModeAutonomous,
+		Objective: "refactor the auth layer to use the new token store",
+	}
+	created, err := CreateAgentPod(ctx, req, "alice")
+	if err != nil {
+		t.Fatalf("CreateAgentPod: %v", err)
+	}
+
+	// Several runs on one repo are only distinguishable by what they are, so
+	// the objective and branch have to survive the round trip intact — a
+	// branch with a slash is not a legal label value and must be annotated.
+	got, err := GetAgentPod(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("GetAgentPod: %v", err)
+	}
+	if got.Objective != req.Objective {
+		t.Errorf("objective = %q, want %q", got.Objective, req.Objective)
+	}
+	if got.Branch != req.Branch {
+		t.Errorf("branch = %q, want %q", got.Branch, req.Branch)
+	}
+	if got.Repo != req.Repo {
+		t.Errorf("repo = %q, want %q", got.Repo, req.Repo)
+	}
+	if got.Project != req.Project {
+		t.Errorf("project = %q, want the value as given %q", got.Project, req.Project)
+	}
+	if got.Mode != types.AgentModeAutonomous {
+		t.Errorf("mode = %q", got.Mode)
+	}
+	pod, _ := cs.CoreV1().Pods(AgentNamespace).Get(ctx, created.ID, metav1.GetOptions{})
+	if pod.Labels["convocate.io/project"] != "my-widget-thing" {
+		t.Errorf("project label = %q, want a slug", pod.Labels["convocate.io/project"])
 	}
 }
