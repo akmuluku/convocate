@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
+	"github.com/asymmetric-effort/convocate/internal/enroll"
 	"github.com/asymmetric-effort/convocate/internal/types"
 )
 
@@ -175,8 +176,10 @@ func CreateAgentExternalSecret(ctx context.Context, podName, owner string) error
 		log.Printf("[agent] Dynamic client not available — skipping ExternalSecret creation")
 		return nil
 	}
-	if owner == "" {
-		return fmt.Errorf("create agent ExternalSecret: empty owner")
+	// The owner lands in an OpenBao path. Validate before interpolating, or an
+	// entity named "../someone-else" reads a secret that is not theirs.
+	if err := enroll.ValidateOwner(owner); err != nil {
+		return fmt.Errorf("create agent ExternalSecret: %w", err)
 	}
 
 	es := &unstructured.Unstructured{

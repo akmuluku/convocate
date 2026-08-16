@@ -11,6 +11,7 @@ import (
 	"github.com/asymmetric-effort/convocate/internal/amgr"
 	"github.com/asymmetric-effort/convocate/internal/auth"
 	"github.com/asymmetric-effort/convocate/internal/db"
+	"github.com/asymmetric-effort/convocate/internal/enroll"
 	"github.com/asymmetric-effort/convocate/internal/events"
 	"github.com/asymmetric-effort/convocate/internal/ide"
 	"github.com/asymmetric-effort/convocate/internal/k8s"
@@ -56,6 +57,7 @@ func main() {
 	auth.Register(mux)
 	nmgr.Register(mux)
 	amgr.Register(mux)
+	enroll.Register(mux)
 	pb.Register(mux)
 	ide.Register(mux)
 	repo.Register(mux)
