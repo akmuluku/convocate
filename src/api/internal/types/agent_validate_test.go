@@ -35,3 +35,40 @@ func TestValidateRepo(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateMode(t *testing.T) {
+	repo := "https://github.com/acme/widget.git"
+
+	valid := []CreateAgentRequest{
+		{},
+		{Mode: AgentModeInteractive},
+		{Mode: AgentModeAutonomous, Objective: "do the thing", Repo: repo},
+		{Mode: AgentModeAutonomous, Objective: "x", Repo: repo,
+			Limits: &AgentLimits{MaxIterations: 5, MaxTokens: 100, StopWhen: "green"}},
+	}
+	for _, r := range valid {
+		if err := r.ValidateMode(); err != nil {
+			t.Errorf("ValidateMode(%+v) = %v, want nil", r, err)
+		}
+	}
+
+	invalid := map[string]CreateAgentRequest{
+		// An autonomous agent with no objective would sit at a prompt looking
+		// healthy and do nothing.
+		"autonomous without objective": {Mode: AgentModeAutonomous, Repo: repo},
+		"autonomous without repo":      {Mode: AgentModeAutonomous, Objective: "x"},
+		"unknown mode":                 {Mode: "batch"},
+		"wrong case":                   {Mode: "Autonomous", Objective: "x", Repo: repo},
+		"negative iterations": {Mode: AgentModeAutonomous, Objective: "x", Repo: repo,
+			Limits: &AgentLimits{MaxIterations: -1}},
+		"negative tokens": {Mode: AgentModeAutonomous, Objective: "x", Repo: repo,
+			Limits: &AgentLimits{MaxTokens: -1}},
+	}
+	for name, r := range invalid {
+		t.Run(name, func(t *testing.T) {
+			if err := r.ValidateMode(); err == nil {
+				t.Fatalf("ValidateMode(%+v) = nil, want an error", r)
+			}
+		})
+	}
+}

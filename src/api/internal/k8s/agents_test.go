@@ -1168,3 +1168,93 @@ func TestCreateAgentPod_InitContainerDoesNotInheritAdminCapabilities(t *testing.
 		t.Fatal("agent container lost its admin capability override")
 	}
 }
+
+func TestCreateAgentPod_AutonomousMode(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	Client = cs
+	DynClient = fakedynamic.NewSimpleDynamicClient(runtime.NewScheme())
+	defer func() { DynClient = nil }()
+	ctx := context.Background()
+
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: AgentNamespace}}
+	cs.CoreV1().Namespaces().Create(ctx, ns, metav1.CreateOptions{})
+
+	objective := `refactor the "auth layer"; use the new token store`
+	req := types.CreateAgentRequest{
+		Project:   "proj-auto",
+		Repo:      "https://github.com/acme/widget.git",
+		Mode:      types.AgentModeAutonomous,
+		Objective: objective,
+		Limits:    &types.AgentLimits{MaxIterations: 10, MaxTokens: 5000000, StopWhen: "tests pass"},
+	}
+	if _, err := CreateAgentPod(ctx, req, "alice"); err != nil {
+		t.Fatalf("CreateAgentPod: %v", err)
+	}
+
+	pod, _ := cs.CoreV1().Pods(AgentNamespace).Get(ctx, "agent-proj-auto", metav1.GetOptions{})
+	env := map[string]string{}
+	for _, e := range pod.Spec.Containers[0].Env {
+		env[e.Name] = e.Value
+	}
+
+	if env["AGENT_MODE"] != types.AgentModeAutonomous {
+		t.Fatalf("AGENT_MODE = %q", env["AGENT_MODE"])
+	}
+	// The objective is user prose: it travels whole, quotes and semicolons
+	// included, and is not sanitised on the way through.
+	if env["AGENT_OBJECTIVE"] != objective {
+		t.Fatalf("AGENT_OBJECTIVE = %q, want %q", env["AGENT_OBJECTIVE"], objective)
+	}
+	if env["AGENT_MAX_ITERATIONS"] != "10" || env["AGENT_MAX_TOKENS"] != "5000000" {
+		t.Fatalf("limits not passed: %v", env)
+	}
+	if env["AGENT_STOP_WHEN"] != "tests pass" {
+		t.Fatalf("AGENT_STOP_WHEN = %q", env["AGENT_STOP_WHEN"])
+	}
+}
+
+func TestCreateAgentPod_InteractiveModeSetsNoLoopEnv(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	Client = cs
+	DynClient = fakedynamic.NewSimpleDynamicClient(runtime.NewScheme())
+	defer func() { DynClient = nil }()
+	ctx := context.Background()
+
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: AgentNamespace}}
+	cs.CoreV1().Namespaces().Create(ctx, ns, metav1.CreateOptions{})
+
+	if _, err := CreateAgentPod(ctx, types.CreateAgentRequest{Project: "proj-inter"}, "alice"); err != nil {
+		t.Fatalf("CreateAgentPod: %v", err)
+	}
+	pod, _ := cs.CoreV1().Pods(AgentNamespace).Get(ctx, "agent-proj-inter", metav1.GetOptions{})
+	for _, e := range pod.Spec.Containers[0].Env {
+		switch e.Name {
+		case "AGENT_MODE", "AGENT_OBJECTIVE", "AGENT_MAX_ITERATIONS",
+			"AGENT_MAX_TOKENS", "AGENT_STOP_WHEN":
+			t.Fatalf("%s set on an interactive agent", e.Name)
+		}
+	}
+}
+
+func TestCreateAgentPod_RejectsAutonomousWithoutObjective(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	Client = cs
+	DynClient = nil
+	ctx := context.Background()
+
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: AgentNamespace}}
+	cs.CoreV1().Namespaces().Create(ctx, ns, metav1.CreateOptions{})
+
+	req := types.CreateAgentRequest{
+		Project: "proj-noobj",
+		Repo:    "https://github.com/acme/widget.git",
+		Mode:    types.AgentModeAutonomous,
+	}
+	if _, err := CreateAgentPod(ctx, req, "alice"); err == nil {
+		t.Fatal("expected autonomous mode without an objective to be rejected")
+	}
+	if _, err := cs.CoreV1().PersistentVolumeClaims(AgentNamespace).
+		Get(ctx, "pvc-agent-proj-noobj", metav1.GetOptions{}); err == nil {
+		t.Fatal("resources were created for a rejected request")
+	}
+}

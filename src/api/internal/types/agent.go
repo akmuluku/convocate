@@ -62,6 +62,53 @@ type CreateAgentRequest struct {
 	// remote's default.
 	Repo   string `json:"repo,omitempty"`
 	Branch string `json:"branch,omitempty"`
+	// Mode is "interactive" (default) or "autonomous". Interactive runs the
+	// Claude CLI and waits for someone to type at it; autonomous runs gnhf,
+	// which drives the CLI in a loop until Objective is met.
+	Mode      string       `json:"mode,omitempty"`
+	Objective string       `json:"objective,omitempty"`
+	Limits    *AgentLimits `json:"limits,omitempty"`
+}
+
+// AgentLimits bounds an unattended run. Zero means unbounded, which gnhf
+// accepts but which nobody should want on a loop nobody is watching.
+type AgentLimits struct {
+	MaxIterations int    `json:"maxIterations,omitempty"`
+	MaxTokens     int    `json:"maxTokens,omitempty"`
+	StopWhen      string `json:"stopWhen,omitempty"`
+}
+
+// Agent modes.
+const (
+	AgentModeInteractive = "interactive"
+	AgentModeAutonomous  = "autonomous"
+)
+
+// ValidateMode checks the mode and everything autonomous mode depends on.
+//
+// An autonomous agent with no objective would sit at a prompt forever looking
+// healthy, and one with no repo would have nothing to work on, so both are
+// rejected here rather than discovered in a pod log at 3am.
+func (r CreateAgentRequest) ValidateMode() error {
+	switch r.Mode {
+	case "", AgentModeInteractive:
+		return nil
+	case AgentModeAutonomous:
+		if r.Objective == "" {
+			return fmt.Errorf("autonomous mode requires an objective")
+		}
+		if r.Repo == "" {
+			return fmt.Errorf("autonomous mode requires a repo to work on")
+		}
+		if r.Limits != nil {
+			if r.Limits.MaxIterations < 0 || r.Limits.MaxTokens < 0 {
+				return fmt.Errorf("limits must not be negative")
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown mode %q", r.Mode)
+	}
 }
 
 // ValidateRepo checks the clone target before a pod is created, so a bad URL

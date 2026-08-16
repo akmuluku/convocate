@@ -8,7 +8,7 @@ import (
 func TestNewProcess_SpawnAndStop(t *testing.T) {
 	m := NewMetrics()
 	// Use "cat" as a mock — it reads stdin and echoes to stdout, runs until EOF
-	p, err := NewProcess(nil, t.TempDir(), m)
+	p, err := NewProcess(commandSpec{mode: ModeInteractive}, t.TempDir(), m)
 	if err != nil {
 		// Claude CLI not available in test — use a simpler command
 		t.Skip("Claude CLI not available, testing with cat")

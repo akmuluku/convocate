@@ -9,7 +9,6 @@ import (
 	"log"
 	"os"
 	"os/exec"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -21,6 +20,7 @@ type Process struct {
 	stdin     io.WriteCloser
 	mu        sync.Mutex // guards cmd lifecycle
 	startedAt time.Time
+	spec      commandSpec
 	flags     []string
 	workDir   string
 	metrics   *Metrics
@@ -34,11 +34,17 @@ type Process struct {
 	done chan struct{}
 }
 
-// NewProcess spawns a Claude CLI process with the given flags.
-// The process runs in workDir with stdin/stdout/stderr pipes.
-func NewProcess(flags []string, workDir string, metrics *Metrics) (*Process, error) {
+// NewProcess spawns the child the given spec describes — the Claude CLI in
+// interactive mode, gnhf in autonomous mode. The process runs in workDir with
+// stdin/stdout/stderr pipes.
+func NewProcess(spec commandSpec, workDir string, metrics *Metrics) (*Process, error) {
+	if err := spec.validate(); err != nil {
+		return nil, err
+	}
+	spec.workDir = workDir
 	p := &Process{
-		flags:   flags,
+		spec:    spec,
+		flags:   spec.claudeFlags,
 		workDir: workDir,
 		metrics: metrics,
 	}
@@ -53,9 +59,10 @@ func (p *Process) start() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	// Build the claude command with flags
-	args := []string{"-c", "claude " + strings.Join(p.flags, " ")}
-	cmd := exec.Command("bash", args...)
+	// No shell. See commandSpec.argv — flags reaching `bash -c` was a command
+	// injection into a pod that holds a subscription token.
+	name, args := p.spec.argv()
+	cmd := exec.Command(name, args...)
 	cmd.Dir = p.workDir
 	cmd.Env = os.Environ()
 
@@ -83,7 +90,8 @@ func (p *Process) start() error {
 		close(p.done)
 	}()
 
-	log.Printf("[process] Claude CLI started (pid=%d, flags=%v)", cmd.Process.Pid, p.flags)
+	log.Printf("[process] %s started in %s mode (pid=%d, args=%v)",
+		name, p.spec.mode, cmd.Process.Pid, args)
 	return nil
 }
 
@@ -217,9 +225,10 @@ func (p *Process) Stop(timeout time.Duration) error {
 
 // Restart stops the current process and starts a new one.
 func (p *Process) Restart(flags []string) error {
-	log.Printf("[process] Restarting Claude CLI...")
+	log.Printf("[process] Restarting %s...", p.spec.mode)
 	p.Stop(10 * time.Second) // Stop always returns nil
 	p.flags = flags
+	p.spec.claudeFlags = flags
 	p.metrics.ClaudeRestarts.Add(1)
 	return p.start()
 }
