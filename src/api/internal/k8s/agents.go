@@ -156,6 +156,23 @@ func UpdateAgentConfigMap(ctx context.Context, podName, claudeMd string) error {
 	return err
 }
 
+// restartPolicyFor decides what happens when the child exits.
+//
+// An autonomous run is meant to outlive the session that started it, so a crash
+// at 3am must not leave the work dead until someone notices. Restarting is safe
+// because the workspace is a PVC and gnhf resumes from the run branch it finds
+// there — a restarted pod picks the run back up rather than starting over.
+//
+// An interactive agent gets the historical behaviour. Nobody is waiting on it
+// unattended, and silently respawning something a person was typing at would
+// hide the failure rather than surface it.
+func restartPolicyFor(mode string) corev1.RestartPolicy {
+	if mode == types.AgentModeAutonomous {
+		return corev1.RestartPolicyOnFailure
+	}
+	return corev1.RestartPolicyNever
+}
+
 // gitEnv teaches git to read the projected token at use time. The helper
 // carries a path, not a secret, so it is safe in the pod manifest — and the
 // token stays in its 0400 file rather than being copied into a gitconfig.
@@ -586,7 +603,7 @@ func CreateAgentPod(ctx context.Context, req types.CreateAgentRequest, owner str
 				},
 			}},
 			Volumes:       volumes,
-			RestartPolicy: corev1.RestartPolicyNever,
+			RestartPolicy: restartPolicyFor(req.Mode),
 		},
 	}
 

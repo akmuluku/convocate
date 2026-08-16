@@ -1370,3 +1370,39 @@ func TestCreateAgentPod_RunDetailIsRecoverable(t *testing.T) {
 		t.Errorf("project label = %q, want a slug", pod.Labels["convocate.io/project"])
 	}
 }
+
+func TestRestartPolicyByMode(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	Client = cs
+	DynClient = fakedynamic.NewSimpleDynamicClient(runtime.NewScheme())
+	defer func() { DynClient = nil }()
+	ctx := context.Background()
+
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: AgentNamespace}}
+	cs.CoreV1().Namespaces().Create(ctx, ns, metav1.CreateOptions{})
+
+	// An autonomous run is meant to outlive the session that started it, and
+	// restarting is safe because gnhf resumes from the run branch on the PVC.
+	auto, err := CreateAgentPod(ctx, types.CreateAgentRequest{
+		Project: "p-auto", Repo: "https://github.com/acme/w.git",
+		Mode: types.AgentModeAutonomous, Objective: "do the thing",
+	}, "alice")
+	if err != nil {
+		t.Fatalf("CreateAgentPod: %v", err)
+	}
+	pod, _ := cs.CoreV1().Pods(AgentNamespace).Get(ctx, auto.ID, metav1.GetOptions{})
+	if pod.Spec.RestartPolicy != corev1.RestartPolicyOnFailure {
+		t.Errorf("autonomous RestartPolicy = %q, want OnFailure", pod.Spec.RestartPolicy)
+	}
+
+	// Silently respawning something a person was typing at would hide the
+	// failure rather than surface it.
+	inter, err := CreateAgentPod(ctx, types.CreateAgentRequest{Project: "p-inter"}, "alice")
+	if err != nil {
+		t.Fatalf("CreateAgentPod: %v", err)
+	}
+	pod, _ = cs.CoreV1().Pods(AgentNamespace).Get(ctx, inter.ID, metav1.GetOptions{})
+	if pod.Spec.RestartPolicy != corev1.RestartPolicyNever {
+		t.Errorf("interactive RestartPolicy = %q, want Never", pod.Spec.RestartPolicy)
+	}
+}
