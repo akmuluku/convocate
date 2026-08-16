@@ -118,14 +118,14 @@ func (s *Server) handleStderr(w http.ResponseWriter, r *http.Request) {
 	s.streamOutput(w, r, false)
 }
 
-// streamOutput upgrades to WebSocket and streams process output.
+// streamOutput streams process output as WebSocket frames to a client that
+// asked to upgrade, and as Server-Sent Events to one that did not.
+//
+// Both are needed. The API proxies this endpoint with a plain HTTP GET —
+// upgrade headers are not forwarded — so anything reaching the agent through
+// the control plane arrives unupgraded. Without the SSE path those clients got
+// 426 Upgrade Required and no output at all.
 func (s *Server) streamOutput(w http.ResponseWriter, r *http.Request, isStdout bool) {
-	conn, err := upgradeWS(w, r)
-	if err != nil {
-		return
-	}
-	defer conn.Close()
-
 	var ch chan []byte
 	var unsub func()
 	if isStdout {
@@ -134,6 +134,17 @@ func (s *Server) streamOutput(w http.ResponseWriter, r *http.Request, isStdout b
 		ch, unsub = s.process.SubscribeStderr()
 	}
 	defer unsub()
+
+	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		s.streamSSE(w, r, ch)
+		return
+	}
+
+	conn, err := upgradeWS(w, r)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
 
 	// Read and discard incoming client frames in background
 	go wsReadDiscard(conn)
@@ -150,6 +161,57 @@ func (s *Server) streamOutput(w http.ResponseWriter, r *http.Request, isStdout b
 			}
 		}
 	}
+}
+
+// streamSSE writes process output as Server-Sent Events until the client goes
+// away or the process exits.
+func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, ch chan []byte) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	for {
+		select {
+		case data := <-ch:
+			if err := writeSSEChunk(w, data); err != nil {
+				return
+			}
+			flusher.Flush()
+		case <-time.After(s.pingInterval):
+			// A comment frame keeps intermediaries from closing an idle stream.
+			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		case <-r.Context().Done():
+			return
+		case <-s.process.Done():
+			return
+		}
+	}
+}
+
+// writeSSEChunk emits a block of process output as SSE data lines.
+//
+// Process output is a byte stream that may hold any number of newlines, and an
+// SSE frame is line-oriented: every line needs its own "data:" prefix or the
+// client sees one mangled event.
+func writeSSEChunk(w io.Writer, data []byte) error {
+	text := strings.TrimSuffix(string(data), "\n")
+	for _, line := range strings.Split(text, "\n") {
+		if _, err := io.WriteString(w, "data: "+line+"\n"); err != nil {
+			return err
+		}
+	}
+	_, err := io.WriteString(w, "\n")
+	return err
 }
 
 // handleRestart gracefully restarts the Claude CLI process.
