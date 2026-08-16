@@ -16,6 +16,13 @@
 //   POD_NAME             — K8s pod name (from downward API)
 //   NODE_NAME            — K8s node name (from downward API)
 //   LISTEN_ADDR          — server listen address (default: :8443)
+//
+// Run as `convocate-agent-wrapper init` it instead clones the target repository
+// into WORK_DIR and writes ~/.gnhf/config.yml, then exits — see init.go. That
+// mode reads:
+//   REPO_URL             — https clone URL (required in init mode)
+//   REPO_BRANCH          — branch to check out (default: remote's default)
+//   HOME                 — writable home for ~/.gnhf (default: /home/claude/state)
 
 package main
 
@@ -35,7 +42,24 @@ import (
 var version = "dev"
 
 func main() {
+	if maybeRunInit(os.Args) {
+		return
+	}
 	run(signalChannel())
+}
+
+// maybeRunInit runs init mode and reports whether it handled the invocation.
+//
+// Init mode does its work and exits — it is the pod's init container, not the
+// wrapper. Dispatching on a subcommand keeps one binary in the image.
+func maybeRunInit(args []string) bool {
+	if len(args) < 2 || args[1] != "init" {
+		return false
+	}
+	if err := runInit(parseInitConfig()); err != nil {
+		log.Fatalf("[init] %v", err)
+	}
+	return true
 }
 
 // signalChannel creates a channel that receives SIGTERM and SIGINT.
@@ -47,16 +71,16 @@ func signalChannel() <-chan os.Signal {
 
 // agentConfig holds parsed environment configuration for the agent wrapper.
 type agentConfig struct {
-	certPath    string
-	keyPath     string
-	jwtKeyPath  string
-	claudeFlags []string
+	certPath     string
+	keyPath      string
+	jwtKeyPath   string
+	claudeFlags  []string
 	claudeMdPath string
-	workDir     string
-	podName     string
-	nodeName    string
-	listenAddr  string
-	saTokenPath string
+	workDir      string
+	podName      string
+	nodeName     string
+	listenAddr   string
+	saTokenPath  string
 }
 
 // parseAgentConfig reads environment variables and returns configuration.
