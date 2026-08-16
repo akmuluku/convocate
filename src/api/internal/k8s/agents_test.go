@@ -1027,3 +1027,144 @@ func TestCreateAgentPod_WritableHome(t *testing.T) {
 		t.Fatal("expected a home volume")
 	}
 }
+
+func TestCreateAgentPod_InitContainerClonesRepo(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	Client = cs
+	DynClient = fakedynamic.NewSimpleDynamicClient(runtime.NewScheme())
+	defer func() { DynClient = nil }()
+	ctx := context.Background()
+
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: AgentNamespace}}
+	cs.CoreV1().Namespaces().Create(ctx, ns, metav1.CreateOptions{})
+
+	req := types.CreateAgentRequest{
+		Project: "proj-clone",
+		Repo:    "https://github.com/acme/widget.git",
+		Branch:  "feat/thing",
+	}
+	if _, err := CreateAgentPod(ctx, req, "alice"); err != nil {
+		t.Fatalf("CreateAgentPod: %v", err)
+	}
+
+	pod, _ := cs.CoreV1().Pods(AgentNamespace).Get(ctx, "agent-proj-clone", metav1.GetOptions{})
+	if len(pod.Spec.InitContainers) != 1 {
+		t.Fatalf("expected 1 init container, got %d", len(pod.Spec.InitContainers))
+	}
+	ic := pod.Spec.InitContainers[0]
+
+	env := map[string]string{}
+	for _, e := range ic.Env {
+		env[e.Name] = e.Value
+	}
+	if env["REPO_URL"] != req.Repo || env["REPO_BRANCH"] != req.Branch {
+		t.Fatalf("init container env does not carry the clone target: %v", env)
+	}
+	// It writes ~/.gnhf/config.yml, which the wrapper then reads — both must
+	// agree on where HOME is.
+	if env["HOME"] != agentHomeDir {
+		t.Fatalf("init HOME = %q, want %q", env["HOME"], agentHomeDir)
+	}
+	var wrapperHome string
+	for _, e := range pod.Spec.Containers[0].Env {
+		if e.Name == "HOME" {
+			wrapperHome = e.Value
+		}
+	}
+	if wrapperHome != env["HOME"] {
+		t.Fatalf("init HOME %q != wrapper HOME %q", env["HOME"], wrapperHome)
+	}
+	// A private remote needs the credential helper at clone time too.
+	if !strings.Contains(env["GIT_CONFIG_VALUE_0"], agentTokenDir+"/github_token") {
+		t.Fatalf("init container cannot authenticate to git: %v", env)
+	}
+
+	mounts := map[string]bool{}
+	for _, m := range ic.VolumeMounts {
+		mounts[m.Name] = true
+	}
+	for _, want := range []string{"workspace", "home", "tokens"} {
+		if !mounts[want] {
+			t.Fatalf("init container is missing the %s mount", want)
+		}
+	}
+	// It has no business reading the Claude token or the pod's TLS key.
+	for _, forbidden := range []string{"claude-auth", "tls"} {
+		if mounts[forbidden] {
+			t.Fatalf("init container should not mount %s", forbidden)
+		}
+	}
+	if ic.SecurityContext == nil || ic.SecurityContext.ReadOnlyRootFilesystem == nil ||
+		!*ic.SecurityContext.ReadOnlyRootFilesystem {
+		t.Fatal("init container must keep the read-only root filesystem")
+	}
+}
+
+func TestCreateAgentPod_NoRepoNoInitContainer(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	Client = cs
+	DynClient = fakedynamic.NewSimpleDynamicClient(runtime.NewScheme())
+	defer func() { DynClient = nil }()
+	ctx := context.Background()
+
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: AgentNamespace}}
+	cs.CoreV1().Namespaces().Create(ctx, ns, metav1.CreateOptions{})
+
+	if _, err := CreateAgentPod(ctx, types.CreateAgentRequest{Project: "proj-norepo"}, "alice"); err != nil {
+		t.Fatalf("CreateAgentPod: %v", err)
+	}
+	pod, _ := cs.CoreV1().Pods(AgentNamespace).Get(ctx, "agent-proj-norepo", metav1.GetOptions{})
+	if len(pod.Spec.InitContainers) != 0 {
+		t.Fatalf("expected no init container without a repo, got %d", len(pod.Spec.InitContainers))
+	}
+}
+
+func TestCreateAgentPod_RejectsBadRepoBeforeCreatingAnything(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	Client = cs
+	DynClient = nil
+	ctx := context.Background()
+
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: AgentNamespace}}
+	cs.CoreV1().Namespaces().Create(ctx, ns, metav1.CreateOptions{})
+
+	req := types.CreateAgentRequest{Project: "proj-badrepo", Repo: "git@github.com:acme/widget.git"}
+	if _, err := CreateAgentPod(ctx, req, "alice"); err == nil {
+		t.Fatal("expected an ssh repo URL to be rejected")
+	}
+	// A rejected request must not leave a PVC behind.
+	if _, err := cs.CoreV1().PersistentVolumeClaims(AgentNamespace).
+		Get(ctx, "pvc-agent-proj-badrepo", metav1.GetOptions{}); err == nil {
+		t.Fatal("resources were created for a rejected request")
+	}
+}
+
+func TestCreateAgentPod_InitContainerDoesNotInheritAdminCapabilities(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	Client = cs
+	DynClient = fakedynamic.NewSimpleDynamicClient(runtime.NewScheme())
+	defer func() { DynClient = nil }()
+	ctx := context.Background()
+
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: AgentNamespace}}
+	cs.CoreV1().Namespaces().Create(ctx, ns, metav1.CreateOptions{})
+
+	req := types.CreateAgentRequest{
+		Project:  "proj-caps",
+		Repo:     "https://github.com/acme/widget.git",
+		Security: &types.AgentSecurity{Capabilities: []string{"NET_ADMIN"}},
+	}
+	if _, err := CreateAgentPod(ctx, req, "alice"); err != nil {
+		t.Fatalf("CreateAgentPod: %v", err)
+	}
+
+	pod, _ := cs.CoreV1().Pods(AgentNamespace).Get(ctx, "agent-proj-caps", metav1.GetOptions{})
+	ic := pod.Spec.InitContainers[0]
+	if len(ic.SecurityContext.Capabilities.Add) != 0 {
+		t.Fatalf("init container inherited added capabilities: %v", ic.SecurityContext.Capabilities.Add)
+	}
+	// The agent container is the one that asked for them.
+	if len(pod.Spec.Containers[0].SecurityContext.Capabilities.Add) != 1 {
+		t.Fatal("agent container lost its admin capability override")
+	}
+}

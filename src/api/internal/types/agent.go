@@ -1,5 +1,11 @@
 package types
 
+import (
+	"fmt"
+	"net/url"
+	"strings"
+)
+
 // Agent represents an agent-container on a node.
 type Agent struct {
 	ID      string      `json:"id"`
@@ -50,6 +56,47 @@ type CreateAgentRequest struct {
 	Network     *AgentNetwork   `json:"network,omitempty"`
 	Logging     bool            `json:"logging,omitempty"`
 	ClaudeMd    string          `json:"claudeMd,omitempty"`
+	// Repo and Branch are what the init container clones. Repo must be an
+	// https URL: the pod authenticates with a token through a git credential
+	// helper, which is an https mechanism. Branch may be empty for the
+	// remote's default.
+	Repo   string `json:"repo,omitempty"`
+	Branch string `json:"branch,omitempty"`
+}
+
+// ValidateRepo checks the clone target before a pod is created, so a bad URL
+// is a 400 at request time rather than an init container in CrashLoopBackOff.
+//
+// The agent binary re-validates in its own module before invoking git. That
+// duplication is deliberate: this check is a courtesy to the caller, the one in
+// the init container is the boundary that actually matters.
+func (r CreateAgentRequest) ValidateRepo() error {
+	if r.Repo == "" {
+		return nil // no repo, no init container
+	}
+	if strings.HasPrefix(r.Repo, "-") {
+		return fmt.Errorf("repo URL may not begin with '-'")
+	}
+	u, err := url.Parse(r.Repo)
+	if err != nil {
+		return fmt.Errorf("repo is not a URL: %w", err)
+	}
+	if u.Scheme != "https" {
+		return fmt.Errorf("repo must be an https URL, got %q", u.Scheme)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("repo URL has no host")
+	}
+	if u.User != nil {
+		return fmt.Errorf("repo URL must not embed credentials")
+	}
+	if strings.HasPrefix(r.Branch, "-") {
+		return fmt.Errorf("branch may not begin with '-'")
+	}
+	if strings.ContainsAny(r.Branch, " \t\n\\:?*[~^") || strings.Contains(r.Branch, "..") {
+		return fmt.Errorf("branch %q is not a valid ref name", r.Branch)
+	}
+	return nil
 }
 
 // ConfigureAgentRequest represents a request to update an agent-container.

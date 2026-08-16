@@ -36,6 +36,11 @@ const gitCredentialHelper = `!f() { echo username=x-access-token; echo "password
 // agentTokenDir holds the non-Claude tokens projected out of OpenBao.
 const agentTokenDir = "/var/run/secrets/convocate"
 
+// agentHomeDir is the writable HOME shared by the init container and the
+// wrapper. The root filesystem is read-only, so ~/.gnhf/config.yml written
+// during init has to land somewhere both can see.
+const agentHomeDir = "/home/claude/state"
+
 // Default resource values for agent pods
 const (
 	defaultCPURequest  = "500m"
@@ -150,6 +155,18 @@ func UpdateAgentConfigMap(ctx context.Context, podName, claudeMd string) error {
 	return err
 }
 
+// gitEnv teaches git to read the projected token at use time. The helper
+// carries a path, not a secret, so it is safe in the pod manifest — and the
+// token stays in its 0400 file rather than being copied into a gitconfig.
+// Both the init container and the wrapper need it: one clones, the other pushes.
+func gitEnv() []corev1.EnvVar {
+	return []corev1.EnvVar{
+		{Name: "GIT_CONFIG_COUNT", Value: "1"},
+		{Name: "GIT_CONFIG_KEY_0", Value: "credential.helper"},
+		{Name: "GIT_CONFIG_VALUE_0", Value: gitCredentialHelper},
+	}
+}
+
 // externalSecretGVR is the ESO ExternalSecret resource, used for both create
 // and cleanup so the two cannot drift apart.
 func externalSecretGVR() schema.GroupVersionResource {
@@ -242,6 +259,10 @@ func CreateAgentPod(ctx context.Context, req types.CreateAgentRequest, owner str
 		image = defaultAgentImage
 	}
 
+	if err := req.ValidateRepo(); err != nil {
+		return nil, err
+	}
+
 	podName := fmt.Sprintf("agent-%s", req.Project)
 	labels := map[string]string{
 		"convocate.io/type":    "agent",
@@ -289,17 +310,10 @@ func CreateAgentPod(ctx context.Context, req types.CreateAgentRequest, owner str
 		// ~/.claude.json) and gnhf (~/.gnhf/config.yml) resolve their config
 		// from $HOME and cannot start without it. Using the PVC rather than an
 		// emptyDir keeps session state across pod restarts.
-		{Name: "HOME", Value: "/home/claude/state"},
+		{Name: "HOME", Value: agentHomeDir},
 	}
 
-	// Teach git to read the projected token at use time. The helper carries a
-	// path, not a secret, so it is safe in the pod manifest — and the token
-	// stays in its 0400 file rather than being copied into a gitconfig.
-	env = append(env,
-		corev1.EnvVar{Name: "GIT_CONFIG_COUNT", Value: "1"},
-		corev1.EnvVar{Name: "GIT_CONFIG_KEY_0", Value: "credential.helper"},
-		corev1.EnvVar{Name: "GIT_CONFIG_VALUE_0", Value: gitCredentialHelper},
-	)
+	env = append(env, gitEnv()...)
 
 	// Add logging flag
 	if req.Logging {
@@ -321,7 +335,7 @@ func CreateAgentPod(ctx context.Context, req types.CreateAgentRequest, owner str
 	// Volume mounts
 	volumeMounts := []corev1.VolumeMount{
 		{Name: "workspace", MountPath: "/home/claude/workspace"},
-		{Name: "home", MountPath: "/home/claude/state"},
+		{Name: "home", MountPath: agentHomeDir},
 		{Name: "claude-md", MountPath: "/home/claude/CLAUDE.md", SubPath: "CLAUDE.md", ReadOnly: true},
 		{Name: "tls", MountPath: "/etc/tls", ReadOnly: true},
 		{Name: "tmp", MountPath: "/tmp"},
@@ -430,6 +444,39 @@ func CreateAgentPod(ctx context.Context, req types.CreateAgentRequest, owner str
 		}
 	}
 
+	// The init container clones the repo before the loop starts. It shares the
+	// workspace, the writable HOME (for ~/.gnhf/config.yml) and the token mount
+	// (git needs the credential helper for a private remote), but nothing else.
+	var initContainers []corev1.Container
+	if req.Repo != "" {
+		initContainers = append(initContainers, corev1.Container{
+			Name:            "clone",
+			Image:           image,
+			ImagePullPolicy: corev1.PullAlways,
+			Command:         []string{"/usr/bin/convocate-agent-wrapper", "init"},
+			Env: append(gitEnv(), []corev1.EnvVar{
+				{Name: "REPO_URL", Value: req.Repo},
+				{Name: "REPO_BRANCH", Value: req.Branch},
+				{Name: "WORK_DIR", Value: "/home/claude/workspace"},
+				{Name: "HOME", Value: agentHomeDir},
+			}...),
+			VolumeMounts: []corev1.VolumeMount{
+				{Name: "workspace", MountPath: "/home/claude/workspace"},
+				{Name: "home", MountPath: agentHomeDir},
+				{Name: "tokens", MountPath: agentTokenDir, ReadOnly: true},
+				{Name: "tmp", MountPath: "/tmp"},
+			},
+			Resources: resources,
+			// Deliberately not containerSC: admin capability overrides are
+			// granted for what the agent does, and cloning a repo is not it.
+			SecurityContext: &corev1.SecurityContext{
+				AllowPrivilegeEscalation: &allowPrivEsc,
+				ReadOnlyRootFilesystem:   &readOnlyFS,
+				Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+			},
+		})
+	}
+
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      podName,
@@ -437,6 +484,7 @@ func CreateAgentPod(ctx context.Context, req types.CreateAgentRequest, owner str
 			Labels:    labels,
 		},
 		Spec: corev1.PodSpec{
+			InitContainers:                initContainers,
 			ServiceAccountName:            "convocate-agent",
 			TerminationGracePeriodSeconds: &gracePeriod,
 			SecurityContext: &corev1.PodSecurityContext{
