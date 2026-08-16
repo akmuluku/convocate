@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -740,5 +741,60 @@ func TestFetchNodeMetrics_InvalidJSON(t *testing.T) {
 	result := fetchNodeMetrics(context.Background())
 	if result != nil {
 		t.Fatal("expected nil result for invalid JSON")
+	}
+}
+
+func TestPodToAgent_RunDetail(t *testing.T) {
+	created := metav1.Date(2026, 8, 15, 12, 30, 0, 0, time.FixedZone("PDT", -7*3600))
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "agent-widget-a1b2c3d4",
+			CreationTimestamp: created,
+			Labels: map[string]string{
+				"convocate.io/project": "my-widget-thing",
+				"convocate.io/owner":   "alice",
+				"convocate.io/mode":    "autonomous",
+			},
+			Annotations: map[string]string{
+				"convocate.io/project":   "My Widget/Thing",
+				"convocate.io/repo":      "https://github.com/acme/widget.git",
+				"convocate.io/branch":    "feat/auth-rework",
+				"convocate.io/objective": "refactor the auth layer",
+			},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	got := podToAgent(pod)
+	if got.ID != "agent-widget-a1b2c3d4" {
+		t.Errorf("ID = %q", got.ID)
+	}
+	// The annotation holds the value as given; the label holds a slug.
+	if got.Project != "My Widget/Thing" {
+		t.Errorf("Project = %q, want the annotated value", got.Project)
+	}
+	if got.Branch != "feat/auth-rework" || got.Objective != "refactor the auth layer" {
+		t.Errorf("run detail lost: %+v", got)
+	}
+	// Ordering a run list depends on this being present and comparable.
+	if got.CreatedAt != "2026-08-15T19:30:00Z" {
+		t.Errorf("CreatedAt = %q, want a UTC RFC3339 timestamp", got.CreatedAt)
+	}
+}
+
+func TestPodToAgent_FallsBackToLabels(t *testing.T) {
+	// Pods created before annotations existed still have to list.
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "agent-legacy",
+			Labels: map[string]string{"convocate.io/project": "legacy", "convocate.io/owner": "bob"},
+		},
+	}
+	got := podToAgent(pod)
+	if got.Project != "legacy" || got.Owner != "bob" {
+		t.Errorf("legacy pod did not map: %+v", got)
+	}
+	if got.CreatedAt != "" {
+		t.Errorf("CreatedAt = %q, want empty for a pod with no timestamp", got.CreatedAt)
 	}
 }

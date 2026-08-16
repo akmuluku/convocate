@@ -267,12 +267,35 @@ func CreateAgentPod(ctx context.Context, req types.CreateAgentRequest, owner str
 		return nil, err
 	}
 
-	podName := fmt.Sprintf("agent-%s", req.Project)
+	// One pod per run, not per project. See runid.go.
+	podName, err := newPodName(req.Project)
+	if err != nil {
+		return nil, err
+	}
 	labels := map[string]string{
 		"convocate.io/type":    "agent",
-		"convocate.io/project": req.Project,
-		"convocate.io/owner":   owner,
+		"convocate.io/project": labelValue(req.Project),
+		"convocate.io/owner":   labelValue(owner),
 		"app":                  "convocate-agent",
+	}
+	if req.Mode != "" {
+		labels["convocate.io/mode"] = labelValue(req.Mode)
+	}
+
+	// Anything that will not survive label constraints — prose, URLs, refs with
+	// slashes — is an annotation. Labels are for selecting; these are for
+	// telling one run from another when you come back to a list of them.
+	annotations := map[string]string{}
+	for k, v := range map[string]string{
+		"convocate.io/project":   req.Project,
+		"convocate.io/owner":     owner,
+		"convocate.io/repo":      req.Repo,
+		"convocate.io/branch":    req.Branch,
+		"convocate.io/objective": req.Objective,
+	} {
+		if v != "" {
+			annotations[k] = v
+		}
 	}
 
 	// Create supporting resources
@@ -506,9 +529,10 @@ func CreateAgentPod(ctx context.Context, req types.CreateAgentRequest, owner str
 
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      podName,
-			Namespace: AgentNamespace,
-			Labels:    labels,
+			Name:        podName,
+			Namespace:   AgentNamespace,
+			Labels:      labels,
+			Annotations: annotations,
 		},
 		Spec: corev1.PodSpec{
 			InitContainers:                initContainers,

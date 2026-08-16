@@ -168,7 +168,7 @@ function CreateAgentDialog({
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [existingProjects, setExistingProjects] = useState<string[]>([]);
-  const [projectsWithAgents, setProjectsWithAgents] = useState<Set<string>>(new Set());
+  const [agentsPerProject, setAgentsPerProject] = useState<Map<string, number>>(new Map());
 
   // Fetch existing project names and agents with existing containers when dialog opens
   useEffect(() => {
@@ -178,23 +178,24 @@ function CreateAgentDialog({
       fetchAgents(0, 200).catch(() => ({ items: [] })),
     ]).then(([projects, agentPage]) => {
       const projectNames = new Set((projects as any[]).map((p: any) => p.name));
-      const taken = new Set<string>();
+      // An agent is one run, so a project may have several. Count them rather
+      // than treating a project as taken.
+      const counts = new Map<string, number>();
       for (const a of agentPage.items || []) {
         if (a.project) {
-          taken.add(a.project);
+          counts.set(a.project, (counts.get(a.project) || 0) + 1);
           projectNames.add(a.project); // Merge agent projects into dropdown
         }
       }
       setExistingProjects(Array.from(projectNames));
-      setProjectsWithAgents(taken);
+      setAgentsPerProject(counts);
     });
   }, [open]);
 
-  const hasDuplicateAgent = !isNewProject && project.trim() !== "" && projectsWithAgents.has(project.trim());
+  const runningHere = (!isNewProject && project.trim() !== "" && agentsPerProject.get(project.trim())) || 0;
 
   const handleSubmit = useCallback(async () => {
     if (!project.trim()) { setError("Please select or create a project."); return; }
-    if (!isNewProject && projectsWithAgents.has(project.trim())) { setError("This project already has an agent-container."); return; }
     setError("");
     setSubmitting(true);
     try {
@@ -264,7 +265,7 @@ function CreateAgentDialog({
         },
         label: "Project",
       }),
-      hasDuplicateAgent ? h("div", { style: { color: "#ef4444", fontSize: "12px", marginTop: "-8px" } }, "This project already has an agent-container.") : null,
+      runningHere > 0 ? h("div", { style: { color: "#94a3b8", fontSize: "12px", marginTop: "-8px" } }, `${runningHere} agent${runningHere === 1 ? "" : "s"} already running on this project.`) : null,
 
       // Claude CLI flags
       h(BuildableList, {
@@ -328,7 +329,7 @@ function CreateAgentDialog({
       error ? h("div", { style: { color: "#ff8888", fontSize: "13px" } }, error) : null,
       h("div", { style: { display: "flex", gap: "8px", justifyContent: "flex-end" } },
         h(Button, { variant: "secondary" as const, onClick: onClose, disabled: submitting }, "Cancel"),
-        h(Button, { variant: "primary" as const, onClick: handleSubmit, disabled: submitting || hasDuplicateAgent },
+        h(Button, { variant: "primary" as const, onClick: handleSubmit, disabled: submitting },
           submitting ? "Creating..." : "Create"
         )
       )

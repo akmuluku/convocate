@@ -350,12 +350,28 @@ func podToAgent(p *corev1.Pod) types.Agent {
 		status = types.AgentStopped
 	}
 
-	_ = time.Now() // avoid unused import
-	return types.Agent{
-		ID:      p.Name,
-		Project: p.Labels["convocate.io/project"],
-		NodeID:  p.Spec.NodeName,
-		Status:  status,
-		Owner:   p.Labels["convocate.io/owner"],
+	// Prefer the annotation: it holds the value as given, where the label holds
+	// a slug that survived K8s constraints.
+	annotated := func(key, fallback string) string {
+		if v := p.Annotations[key]; v != "" {
+			return v
+		}
+		return fallback
 	}
+
+	agent := types.Agent{
+		ID:        p.Name,
+		Project:   annotated("convocate.io/project", p.Labels["convocate.io/project"]),
+		NodeID:    p.Spec.NodeName,
+		Status:    status,
+		Owner:     annotated("convocate.io/owner", p.Labels["convocate.io/owner"]),
+		Mode:      p.Labels["convocate.io/mode"],
+		Repo:      p.Annotations["convocate.io/repo"],
+		Branch:    p.Annotations["convocate.io/branch"],
+		Objective: p.Annotations["convocate.io/objective"],
+	}
+	if ts := p.CreationTimestamp; !ts.IsZero() {
+		agent.CreatedAt = ts.UTC().Format(time.RFC3339)
+	}
+	return agent
 }

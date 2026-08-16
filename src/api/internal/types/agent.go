@@ -6,7 +6,9 @@ import (
 	"strings"
 )
 
-// Agent represents an agent-container on a node.
+// Agent represents one run: an agent-container on a node, working a single
+// objective. The ID is the run identifier and the pod name; Project is a label
+// for grouping, not an identity.
 type Agent struct {
 	ID      string      `json:"id"`
 	Project string      `json:"project"`
@@ -14,6 +16,12 @@ type Agent struct {
 	Status  AgentStatus `json:"status"`
 	Expose  string      `json:"expose,omitempty"`
 	Owner   string      `json:"owner"`
+	// What this run is, for telling several runs on one repo apart.
+	Mode      string `json:"mode,omitempty"`
+	Repo      string `json:"repo,omitempty"`
+	Branch    string `json:"branch,omitempty"`
+	Objective string `json:"objective,omitempty"`
+	CreatedAt string `json:"createdAt,omitempty"`
 }
 
 // AgentResources defines CPU, memory, and storage limits for an agent pod.
